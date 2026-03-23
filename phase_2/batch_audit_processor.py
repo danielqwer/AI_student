@@ -42,14 +42,16 @@ BATCH_WORK_DIR.mkdir(parents=True, exist_ok=True)
 @dataclass
 class VideoTask:
     """單個影片評估任務"""
-    video_url: str
+    video_url: Optional[str]          # YouTube URL, or None if using local file
     title: str
     persona: str  # Simplified: just the student_persona string
+    video_file: Optional[str] = None  # local MP4 path (skip download when set)
     video_id: Optional[str] = None
     video_path: Optional[Path] = None
     file_uri: Optional[str] = None
     agent1_request_id: Optional[str] = None
     agent3_request_id: Optional[str] = None
+    _is_local: bool = False           # True when video_path came from video_file
 
 # ============================================================================
 # Helper Functions
@@ -213,17 +215,17 @@ KNOWLEDGE BOUNDARY:
         print("=" * 80)
         
         tasks = []
-        
-        # Group by video URL to avoid duplicate downloads
+
+        # Group by video URL to avoid duplicate downloads (local-file tasks skip this)
         url_to_tasks = {}
-        
+        local_tasks = []
+
         for idx, config in enumerate(input_config, 1):
-            video_url = config["video_url"]
+            video_url = config.get("video_url")
+            video_file = config.get("video_file")   # local MP4 path (optional)
             title = config["title"]
-            
-            # Load personas - support two modes:
-            # 1. Direct personas in config (new format)
-            # 2. Load from CSV by title (legacy format)
+
+            # Load personas
             if "personas" in config and config["personas"]:
                 personas = config["personas"]
                 print(f"[{idx}] {title}")
@@ -235,53 +237,56 @@ KNOWLEDGE BOUNDARY:
                     continue
                 print(f"[{idx}] {title}")
                 print(f"    Personas: {len(personas)} (from CSV)")
-            
-            # Create task for each persona
+
             for persona in personas:
                 task = VideoTask(
                     video_url=video_url,
                     title=title,
-                    persona=persona
+                    persona=persona,
+                    video_file=video_file,
                 )
                 tasks.append(task)
-                
-                # Group by URL
-                if video_url not in url_to_tasks:
-                    url_to_tasks[video_url] = []
-                url_to_tasks[video_url].append(task)
-        
+
+                if video_file:
+                    # Local file — resolve path and mark, no download needed
+                    task.video_path = Path(video_file).resolve()
+                    task.video_id = Path(video_file).stem
+                    task._is_local = True
+                    local_tasks.append(task)
+                else:
+                    if video_url not in url_to_tasks:
+                        url_to_tasks[video_url] = []
+                    url_to_tasks[video_url].append(task)
+
         print(f"\n✓ Total tasks prepared: {len(tasks)}")
-        print(f"✓ Unique videos: {len(url_to_tasks)}\n")
-        
-        # Download all unique videos asynchronously
-        print("=" * 80)
-        print("PHASE 2: VIDEO DOWNLOAD (Async)")
-        print("=" * 80)
-        
-        download_tasks = []
-        urls = list(url_to_tasks.keys())
-        
-        for idx, url in enumerate(urls, 1):
-            download_tasks.append(download_video_async(url, idx, len(urls)))
-        
-        # Execute all downloads in parallel
-        download_results = await asyncio.gather(*download_tasks, return_exceptions=True)
-        
-        # Map results back to tasks
-        for url, result in zip(urls, download_results):
-            if isinstance(result, Exception):
-                print(f"✗ Failed to download {url}: {result}")
-                continue
-            
-            video_id, video_path = result
-            
-            # Update all tasks with this URL
-            for task in url_to_tasks[url]:
-                task.video_id = video_id
-                task.video_path = video_path
-        
-        print(f"\n✓ Downloaded {len([r for r in download_results if not isinstance(r, Exception)])} videos\n")
-        
+        print(f"✓ Local files: {len(local_tasks)} | URLs to download: {len(url_to_tasks)}\n")
+
+        # Download remote videos
+        if url_to_tasks:
+            print("=" * 80)
+            print("PHASE 2: VIDEO DOWNLOAD (Async)")
+            print("=" * 80)
+
+            download_coros = []
+            urls = list(url_to_tasks.keys())
+            for idx, url in enumerate(urls, 1):
+                download_coros.append(download_video_async(url, idx, len(urls)))
+
+            download_results = await asyncio.gather(*download_coros, return_exceptions=True)
+
+            for url, result in zip(urls, download_results):
+                if isinstance(result, Exception):
+                    print(f"✗ Failed to download {url}: {result}")
+                    continue
+                video_id, video_path = result
+                for task in url_to_tasks[url]:
+                    task.video_id = video_id
+                    task.video_path = video_path
+
+            print(f"\n✓ Downloaded {len([r for r in download_results if not isinstance(r, Exception)])} videos\n")
+        else:
+            print("PHASE 2: VIDEO DOWNLOAD — skipped (all tasks use local files)\n")
+
         return tasks
     
     def run_agent1_sync(self, video_path: Path, title: str) -> Dict:
@@ -1213,12 +1218,12 @@ async def main():
     # ============================================================
     # Build output directory name with optional tag
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    test_tag = os.getenv('TEST_TAG', 'finegrain_persona')
-    if test_tag:
-        dir_name = f"concurrent_{timestamp}_{test_tag}"
+    if os.getenv('EVAL_OUTPUT_DIR'):
+        output_dir = Path(os.getenv('EVAL_OUTPUT_DIR'))
     else:
-        dir_name = f"concurrent_{timestamp}"
-    output_dir = EVAL_RESULTS_DIR / dir_name
+        test_tag = os.getenv('TEST_TAG', 'finegrain_persona')
+        dir_name = f"concurrent_{timestamp}_{test_tag}" if test_tag else f"concurrent_{timestamp}"
+        output_dir = EVAL_RESULTS_DIR / dir_name
     csv_path = await processor.process_all_tasks(tasks, output_dir)
     
     # ============================================================
@@ -1228,9 +1233,9 @@ async def main():
     print("PHASE 5: CLEANUP")
     print("=" * 80)
     
-    # Clean up temporary videos
+    # Clean up temporary downloaded videos (never delete local files)
     for task in tasks:
-        if task.video_path and task.video_path.exists():
+        if task.video_path and task.video_path.exists() and not task._is_local:
             try:
                 task.video_path.unlink()
                 print(f"✓ Deleted: {task.video_path.name}")
